@@ -2,9 +2,16 @@ export type NavigateMode = "auto" | "pedestrian" | "bicycle" | "none";
 
 export interface MapPlace {
   name: string;
+  /** Original key in `places:` when `name` is overridden by a `@[Place|Alias]` display label. */
+  canonicalName?: string;
   lat: number;
   lon: number;
   navigate?: NavigateMode;
+}
+
+export interface LineRange {
+  startLine: number;
+  endLine: number;
 }
 
 export interface MapBlockConfig {
@@ -269,13 +276,126 @@ export function upsertPlaceInNote(noteContent: string, place: MapPlace): string 
 
 const MENTION_RE = /@\[([^\]]+)\]/g;
 
-function extractMentionsFromLine(line: string): string[] {
-  const names: string[] = [];
+export interface ParsedMention {
+  target: string;
+  label?: string;
+  /** Character offset within the line (inclusive start, exclusive end). */
+  from: number;
+  to: number;
+}
+
+export function extractMentionsFromLine(line: string): ParsedMention[] {
+  const mentions: ParsedMention[] = [];
   for (const match of line.matchAll(MENTION_RE)) {
-    const name = match[1].trim();
-    if (name) names.push(name);
+    const raw = match[1];
+    const from = match.index ?? 0;
+    const to = from + match[0].length;
+    const pipeIdx = raw.indexOf("|");
+    if (pipeIdx !== -1) {
+      const target = raw.slice(0, pipeIdx).trim();
+      const label = raw.slice(pipeIdx + 1).trim();
+      if (target) {
+        mentions.push(label ? { target, label, from, to } : { target, from, to });
+      }
+    } else {
+      const target = raw.trim();
+      if (target) mentions.push({ target, from, to });
+    }
   }
-  return names;
+  return mentions;
+}
+
+export function resolvePlaceName(
+  target: string,
+  places: Record<string, MapPlace>,
+): MapPlace | null {
+  if (places[target]) return places[target];
+  const lower = target.toLowerCase();
+  for (const place of Object.values(places)) {
+    if (place.name.toLowerCase() === lower) return place;
+  }
+  return null;
+}
+
+/**
+ * Find all `@[...]` mentions overlapping the character range `[from, to]` in `noteContent`.
+ * Ignores mentions inside fenced code blocks.
+ */
+export function findMentionsInRange(
+  noteContent: string,
+  from: number,
+  to: number,
+): ParsedMention[] {
+  const results: ParsedMention[] = [];
+  const lines = noteContent.split("\n");
+  let offset = 0;
+  let inFence = false;
+
+  for (const rawLine of lines) {
+    const lineStart = offset;
+    const lineEnd = lineStart + rawLine.length;
+    offset = lineEnd + 1;
+
+    if (/^```/.test(rawLine.trim())) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    if (lineEnd < from || lineStart > to) continue;
+
+    for (const m of extractMentionsFromLine(rawLine)) {
+      const absFrom = lineStart + m.from;
+      const absTo = lineStart + m.to;
+      if (absFrom <= to && absTo >= from) {
+        results.push({ ...m, from: absFrom, to: absTo });
+      }
+    }
+  }
+  return results;
+}
+
+/**
+ * Find the contiguous non-blank paragraph/list block containing `cursorLine` (0-based).
+ * Returns null if `cursorLine` is blank or inside a fenced code block.
+ */
+export function findFocusedBlockRange(
+  noteContent: string,
+  cursorLine: number,
+): LineRange | null {
+  const lines = noteContent.split(/\r?\n/);
+  if (cursorLine < 0 || cursorLine >= lines.length) return null;
+
+  // Determine which lines are inside fenced code blocks
+  const fenced = new Array<boolean>(lines.length).fill(false);
+  let inFence = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^```/.test(lines[i].trim())) {
+      fenced[i] = true;
+      inFence = !inFence;
+    } else if (inFence) {
+      fenced[i] = true;
+    }
+  }
+
+  if (fenced[cursorLine] || lines[cursorLine].trim() === "") {
+    return null;
+  }
+
+  let startLine = cursorLine;
+  while (startLine > 0 && !fenced[startLine - 1] && lines[startLine - 1].trim() !== "") {
+    startLine--;
+  }
+
+  let endLine = cursorLine;
+  while (
+    endLine < lines.length - 1 &&
+    !fenced[endLine + 1] &&
+    lines[endLine + 1].trim() !== ""
+  ) {
+    endLine++;
+  }
+
+  return { startLine, endLine };
 }
 
 function resolvePlace(
@@ -297,7 +417,9 @@ function resolvePlace(
 export function extractMapView(
   noteContent: string,
   config: MapBlockConfig,
+  options?: { focusRange?: LineRange | null },
 ): MapViewData {
+  const focusRange = options?.focusRange ?? null;
   const lowerIndex = new Map<string, MapPlace>();
   for (const place of Object.values(config.places)) {
     lowerIndex.set(place.name.toLowerCase(), place);
@@ -309,25 +431,32 @@ export function extractMapView(
 
   let inFence = false;
   let nextColorIndex = 0;
-  let currentList: { kind: "ordered" | "unordered"; places: MapPlace[] } | null =
-    null;
+  let currentList: {
+    kind: "ordered" | "unordered";
+    places: MapPlace[];
+    hasFocusedLine: boolean;
+  } | null = null;
 
   const flushList = () => {
     if (currentList && currentList.places.length > 0) {
       const colorIndex = nextColorIndex++;
-      for (const p of currentList.places) {
-        if (pinColorIndex[p.name] === undefined) {
-          pinColorIndex[p.name] = colorIndex;
+      if (!focusRange || currentList.hasFocusedLine) {
+        for (const p of currentList.places) {
+          if (pinColorIndex[p.name] === undefined) {
+            pinColorIndex[p.name] = colorIndex;
+          }
         }
-      }
-      if (currentList.kind === "ordered" && currentList.places.length >= 2) {
-        routes.push({ places: currentList.places, colorIndex });
+        if (currentList.kind === "ordered" && currentList.places.length >= 2) {
+          routes.push({ places: currentList.places, colorIndex });
+        }
       }
     }
     currentList = null;
   };
 
-  for (const rawLine of noteContent.split(/\r?\n/)) {
+  const lines = noteContent.split(/\r?\n/);
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const rawLine = lines[lineIdx];
     const trimmed = rawLine.trim();
 
     if (/^```/.test(trimmed)) {
@@ -337,6 +466,10 @@ export function extractMapView(
     }
     if (inFence) continue;
 
+    const inFocus =
+      !focusRange ||
+      (lineIdx >= focusRange.startLine && lineIdx <= focusRange.endLine);
+
     const isOrderedItem = /^\s*\d+\.\s+/.test(rawLine);
     const isUnorderedItem = /^\s*[-*+]\s+/.test(rawLine);
     const isBlank = trimmed === "";
@@ -345,31 +478,48 @@ export function extractMapView(
 
     if (isOrderedItem) {
       if (currentList && currentList.kind !== "ordered") flushList();
-      if (!currentList) currentList = { kind: "ordered", places: [] };
+      if (!currentList) {
+        currentList = { kind: "ordered", places: [], hasFocusedLine: false };
+      }
     } else if (isUnorderedItem) {
       if (currentList && currentList.kind !== "unordered") flushList();
-      if (!currentList) currentList = { kind: "unordered", places: [] };
+      if (!currentList) {
+        currentList = { kind: "unordered", places: [], hasFocusedLine: false };
+      }
     } else if (isBlank || !isIndentedContinuation) {
       flushList();
     }
 
+    if (currentList && inFocus) {
+      currentList.hasFocusedLine = true;
+    }
+
     const mentions = extractMentionsFromLine(rawLine);
-    for (const name of mentions) {
-      const resolved = resolvePlace(name, config.places, lowerIndex);
+    for (const mention of mentions) {
+      const resolved = resolvePlace(mention.target, config.places, lowerIndex);
       if (!resolved) continue;
-      if (!seenPins.has(resolved.name)) {
-        seenPins.set(resolved.name, resolved);
+      const pinPlace: MapPlace = mention.label
+        ? { ...resolved, name: mention.label, canonicalName: resolved.name }
+        : resolved;
+      if (inFocus) {
+        const existing = seenPins.get(resolved.name);
+        if (!existing || (mention.label && existing.name === resolved.name)) {
+          seenPins.set(resolved.name, pinPlace);
+        }
       }
       if (currentList) {
-        currentList.places.push(resolved);
+        currentList.places.push(
+          inFocus ? (seenPins.get(resolved.name) ?? pinPlace) : pinPlace,
+        );
       }
     }
   }
 
   flushList();
 
-  const pins =
-    seenPins.size > 0
+  const pins = focusRange
+    ? Array.from(seenPins.values())
+    : seenPins.size > 0
       ? Array.from(seenPins.values())
       : Object.values(config.places);
 

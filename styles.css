@@ -152,6 +152,25 @@
   cursor: pointer;
 }
 
+.household-map-btn.is-active {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  border-color: var(--interactive-accent);
+}
+
+/* Editor ↔ Map sync & focus mode */
+
+.household-place-highlight {
+  background: color-mix(in srgb, var(--interactive-accent) 28%, transparent);
+  border-radius: 4px;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--interactive-accent) 45%, transparent);
+}
+
+.cm-line.household-focus-dimmed {
+  opacity: 0.28;
+  transition: opacity 150ms ease;
+}
+
 .household-map-notice {
   padding: 0.75rem 1rem;
   border-radius: 8px;

@@ -14,11 +14,19 @@ import {
 } from "obsidian";
 import {
   extractMapView,
+  findFocusedBlockRange,
   parseMapBlock,
   resolveLegMode,
   type MapBlockConfig,
   type MapPlace,
+  type MapViewData,
 } from "./map-data";
+import {
+  getMapSyncState,
+  subscribeMapSync,
+  updateMapSyncState,
+  type MapSyncState,
+} from "./map-sync";
 import {
   fetchRouteLeg,
   getStadiaStyleUrl,
@@ -49,6 +57,11 @@ export class MapWidget extends MarkdownRenderChild {
   private map: MapLibreMap | null = null;
   private apiKey: string | null = null;
   private currentPins: MapPlace[] = [];
+  private currentView: MapViewData | null = null;
+  private focusBtn: HTMLButtonElement | null = null;
+  private unsubscribeSync: (() => void) | null = null;
+  private lastFocusKey = "";
+  private lastAppliedFocusRangeKey = "off";
   private refreshTimer: number | null = null;
   private routeSeq = 0;
   private destroyed = false;
@@ -80,10 +93,15 @@ export class MapWidget extends MarkdownRenderChild {
         }
       }),
     );
+    this.unsubscribeSync = subscribeMapSync(this.ctx.sourcePath, (state) => {
+      this.handleSyncUpdate(state);
+    });
   }
 
   onunload(): void {
     this.destroyed = true;
+    this.unsubscribeSync?.();
+    this.unsubscribeSync = null;
     if (this.refreshTimer !== null) {
       window.clearTimeout(this.refreshTimer);
       this.refreshTimer = null;
@@ -109,6 +127,24 @@ export class MapWidget extends MarkdownRenderChild {
     const canvasHost = root.createDiv({ cls: "household-map-canvas" });
 
     const toolbar = root.createDiv({ cls: "household-map-toolbar" });
+    const focusBtn = toolbar.createEl("button", {
+      text: "Focus",
+      cls: "household-map-btn",
+      attr: {
+        type: "button",
+        title: "Focus mode: only show places in the current paragraph/list",
+      },
+    });
+    this.focusBtn = focusBtn;
+    if (getMapSyncState(this.ctx.sourcePath).focusMode) {
+      focusBtn.addClass("is-active");
+    }
+    this.registerDomEvent(focusBtn, "click", (ev) => {
+      ev.preventDefault();
+      const prev = getMapSyncState(this.ctx.sourcePath).focusMode;
+      updateMapSyncState(this.ctx.sourcePath, { focusMode: !prev });
+    });
+
     const centerBtn = toolbar.createEl("button", {
       text: "Center",
       cls: "household-map-btn",
@@ -180,14 +216,29 @@ export class MapWidget extends MarkdownRenderChild {
     });
 
     map.addLayer({
+      id: "household-places-emphasis",
+      type: "circle",
+      source: "household-places",
+      filter: ["==", ["get", "emphasized"], true],
+      paint: {
+        "circle-radius": 15,
+        "circle-color": ["get", "color"],
+        "circle-opacity": 0.25,
+        "circle-stroke-color": ["get", "color"],
+        "circle-stroke-width": 2,
+        "circle-stroke-opacity": 0.85,
+      },
+    });
+
+    map.addLayer({
       id: "household-places-pin",
       type: "circle",
       source: "household-places",
       paint: {
-        "circle-radius": 7,
+        "circle-radius": ["case", ["get", "emphasized"], 9.5, 7],
         "circle-color": ["get", "color"],
         "circle-stroke-color": "#ffffff",
-        "circle-stroke-width": 2.5,
+        "circle-stroke-width": ["case", ["get", "emphasized"], 3, 2.5],
       },
     });
 
@@ -197,9 +248,10 @@ export class MapWidget extends MarkdownRenderChild {
       source: "household-places",
       layout: {
         "text-field": ["get", "name"],
-        "text-size": 12,
-        "text-offset": [0, 1.1],
+        "text-size": ["case", ["get", "emphasized"], 14, 12],
+        "text-offset": [0, 1.15],
         "text-anchor": "top",
+        "text-allow-overlap": true,
       },
       paint: {
         "text-color": document.body.classList.contains("theme-dark")
@@ -212,11 +264,16 @@ export class MapWidget extends MarkdownRenderChild {
       },
     });
 
-    map.on("mouseenter", "household-places-pin", () => {
+    map.on("mouseenter", "household-places-pin", (ev) => {
       map.getCanvas().style.cursor = "pointer";
+      const canonical = ev.features?.[0]?.properties?.canonicalName;
+      if (typeof canonical === "string" && canonical) {
+        updateMapSyncState(this.ctx.sourcePath, { mapHoveredPlace: canonical });
+      }
     });
     map.on("mouseleave", "household-places-pin", () => {
       map.getCanvas().style.cursor = "";
+      updateMapSyncState(this.ctx.sourcePath, { mapHoveredPlace: null });
     });
 
     map.on("click", "household-places-pin", (ev) => {
@@ -224,6 +281,9 @@ export class MapWidget extends MarkdownRenderChild {
       if (!feature || feature.geometry.type !== "Point") return;
       const [lon, lat] = feature.geometry.coordinates as [number, number];
       const name = String(feature.properties?.name ?? "");
+      const canonical = String(feature.properties?.canonicalName ?? name);
+
+      updateMapSyncState(this.ctx.sourcePath, { mapSelectedPlace: canonical });
 
       const popupEl = document.createElement("div");
       popupEl.className = "household-map-popup";
@@ -239,10 +299,15 @@ export class MapWidget extends MarkdownRenderChild {
       link.textContent = "Open in Maps";
       popupEl.appendChild(link);
 
-      new Popup({ offset: 12 })
+      const popup = new Popup({ offset: 12 })
         .setLngLat([lon, lat])
         .setDOMContent(popupEl)
         .addTo(map);
+      popup.on("close", () => {
+        if (getMapSyncState(this.ctx.sourcePath).mapSelectedPlace === canonical) {
+          updateMapSyncState(this.ctx.sourcePath, { mapSelectedPlace: null });
+        }
+      });
     });
   }
 
@@ -256,6 +321,58 @@ export class MapWidget extends MarkdownRenderChild {
     }, 400);
   }
 
+  private handleSyncUpdate(state: MapSyncState): void {
+    if (this.destroyed) return;
+    this.focusBtn?.toggleClass("is-active", state.focusMode);
+
+    const focusKey = state.focusMode ? `on:${state.cursorLine ?? ""}` : "off";
+    if (focusKey !== this.lastFocusKey) {
+      this.lastFocusKey = focusKey;
+      void this.refreshData(false);
+      return;
+    }
+
+    this.updatePlacesSource(state);
+  }
+
+  private updatePlacesSource(sync: MapSyncState): void {
+    if (!this.map || !this.currentView) return;
+    const placesSource = this.map.getSource("household-places") as
+      | GeoJSONSource
+      | undefined;
+    if (!placesSource) return;
+
+    const view = this.currentView;
+    placesSource.setData({
+      type: "FeatureCollection",
+      features: view.pins.map((place) => {
+        const canonicalName = place.canonicalName ?? place.name;
+        const colorIdx = view.pinColorIndex[place.name];
+        const color =
+          colorIdx !== undefined
+            ? ROUTE_COLORS[colorIdx % ROUTE_COLORS.length]
+            : "#495057";
+        const emphasized =
+          sync.cursorPlaces.has(canonicalName) ||
+          sync.mapHoveredPlace === canonicalName ||
+          sync.mapSelectedPlace === canonicalName;
+        return {
+          type: "Feature",
+          geometry: {
+            type: "Point",
+            coordinates: [place.lon, place.lat],
+          },
+          properties: {
+            name: place.name,
+            canonicalName,
+            color,
+            emphasized,
+          },
+        };
+      }),
+    });
+  }
+
   private async refreshData(fitBounds: boolean): Promise<void> {
     if (!this.map || !this.apiKey || this.destroyed) return;
 
@@ -265,36 +382,31 @@ export class MapWidget extends MarkdownRenderChild {
     const noteContent = await this.app.vault.cachedRead(file);
     if (this.destroyed || !this.map) return;
 
-    const view = extractMapView(noteContent, this.config);
+    const sync = getMapSyncState(this.ctx.sourcePath);
+    const focusRange =
+      sync.focusMode && sync.cursorLine !== null
+        ? findFocusedBlockRange(noteContent, sync.cursorLine)
+        : null;
+    this.lastFocusKey = sync.focusMode ? `on:${sync.cursorLine ?? ""}` : "off";
+    const rangeKey = focusRange
+      ? `${focusRange.startLine}:${focusRange.endLine}`
+      : sync.focusMode
+        ? "empty"
+        : "off";
+    const focusRangeChanged = rangeKey !== this.lastAppliedFocusRangeKey;
+    this.lastAppliedFocusRangeKey = rangeKey;
+
+    const view = extractMapView(noteContent, this.config, { focusRange });
+    this.currentView = view;
     this.currentPins = view.pins;
+    this.updatePlacesSource(sync);
 
-    const placesSource = this.map.getSource("household-places") as
-      | GeoJSONSource
-      | undefined;
-    placesSource?.setData({
-      type: "FeatureCollection",
-      features: view.pins.map((place) => {
-        const colorIdx = view.pinColorIndex[place.name];
-        const color =
-          colorIdx !== undefined
-            ? ROUTE_COLORS[colorIdx % ROUTE_COLORS.length]
-            : "#495057";
-        return {
-          type: "Feature",
-          geometry: {
-            type: "Point",
-            coordinates: [place.lon, place.lat],
-          },
-          properties: {
-            name: place.name,
-            color,
-          },
-        };
-      }),
-    });
-
-    if (fitBounds && view.pins.length > 0) {
-      this.fitToPins(false);
+    if (view.pins.length > 0) {
+      if (fitBounds) {
+        this.fitToPins(false);
+      } else if (focusRangeChanged) {
+        this.fitToPins(true);
+      }
     }
 
     const seq = ++this.routeSeq;

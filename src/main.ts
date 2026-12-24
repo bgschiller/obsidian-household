@@ -7,6 +7,8 @@ import {
 import { regroupText, ungroupText } from "./grocery";
 import { GroceryButtonsWidget } from "./grocery-buttons";
 import { MapWidget } from "./map-block";
+import { createMapEditorExtension } from "./map-editor-ext";
+import { getMapSyncState, updateMapSyncState } from "./map-sync";
 import { PlaceSuggest } from "./place-suggest";
 import { StarchartWidget } from "./starchart-block";
 
@@ -45,7 +47,19 @@ export default class HouseholdPlugin extends Plugin {
       },
     );
 
+    this.addCommand({
+      id: "toggle-map-focus",
+      name: "Toggle map focus mode",
+      callback: () => {
+        const file = this.app.workspace.getActiveFile();
+        if (!file) return;
+        const prev = getMapSyncState(file.path).focusMode;
+        updateMapSyncState(file.path, { focusMode: !prev });
+      },
+    });
+
     this.registerEditorSuggest(new PlaceSuggest(this.app));
+    this.registerEditorExtension(createMapEditorExtension());
   }
 
   private groupSelection(editor: Editor): void {

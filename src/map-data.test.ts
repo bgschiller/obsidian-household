@@ -3,6 +3,8 @@ import {
   computePlacesCenter,
   decodePolyline6,
   extractMapView,
+  findFocusedBlockRange,
+  findMentionsInRange,
   hasMapBlock,
   parseEnvFile,
   parseMapBlock,
@@ -171,6 +173,69 @@ Also heard @[Unused Place] is nice.
     const view = extractMapView(note, config);
     expect(view.pins).toHaveLength(5);
     expect(view.routes).toHaveLength(0);
+  });
+
+  it("supports @[Place|Display Name] alias syntax", () => {
+    const note = `
+\`\`\`map
+\`\`\`
+1. Start at @[Portland Airport|PDX]
+2. End at @[Screen Door | Best Chicken]
+`;
+    const view = extractMapView(note, config);
+    expect(view.pins.map((p) => p.name)).toEqual(["PDX", "Best Chicken"]);
+    expect(view.routes).toHaveLength(1);
+    expect(view.routes[0].places.map((p) => p.name)).toEqual([
+      "PDX",
+      "Best Chicken",
+    ]);
+    expect(view.pinColorIndex["PDX"]).toBe(0);
+    expect(view.pinColorIndex["Best Chicken"]).toBe(0);
+  });
+
+  it("filters pins and routes to focusRange while preserving list colors", () => {
+    const note = [
+      "```map",
+      "```",
+      "",
+      "1. Land at @[Portland Airport]",
+      "2. Visit @[Powell's Books]",
+      "",
+      "1. Dinner at @[Screen Door]",
+      "2. Walk to @[Oregon Zoo]",
+    ].join("\n");
+
+    const focusRange = findFocusedBlockRange(note, 6);
+    expect(focusRange).toEqual({ startLine: 6, endLine: 7 });
+
+    const view = extractMapView(note, config, { focusRange });
+    expect(view.pins.map((p) => p.name)).toEqual(["Screen Door", "Oregon Zoo"]);
+    expect(view.routes).toHaveLength(1);
+    expect(view.routes[0].colorIndex).toBe(1);
+    expect(view.pinColorIndex["Screen Door"]).toBe(1);
+  });
+
+  it("finds mentions overlapping a cursor or selection range", () => {
+    const note = "Visit @[Powell's Books|Powell's] then @[Screen Door].";
+    const startOfFirst = note.indexOf("@[Powell");
+    const insideFirst = startOfFirst + 10;
+    const m1 = findMentionsInRange(note, insideFirst, insideFirst);
+    expect(m1).toHaveLength(1);
+    expect(m1[0].target).toBe("Powell's Books");
+    expect(m1[0].label).toBe("Powell's");
+
+    const mBoth = findMentionsInRange(note, startOfFirst, note.length);
+    expect(mBoth.map((m) => m.target)).toEqual([
+      "Powell's Books",
+      "Screen Door",
+    ]);
+  });
+
+  it("returns null focusRange on blank lines or inside code fences", () => {
+    const note = "```map\nplaces:\n```\n\nHello @[Screen Door]";
+    expect(findFocusedBlockRange(note, 1)).toBeNull();
+    expect(findFocusedBlockRange(note, 3)).toBeNull();
+    expect(findFocusedBlockRange(note, 4)).toEqual({ startLine: 4, endLine: 4 });
   });
 });
 

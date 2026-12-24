@@ -1,11 +1,31 @@
 import esbuild from "esbuild";
+import fs from "fs";
+import path from "path";
 import process from "process";
 
 const prod = process.argv[2] === "production";
 
+const maplibreWorkerPlugin = {
+  name: "maplibre-worker",
+  setup(build) {
+    build.onResolve({ filter: /^virtual:maplibre-worker$/ }, () => ({
+      path: "virtual:maplibre-worker",
+      namespace: "maplibre-worker",
+    }));
+    build.onLoad({ filter: /.*/, namespace: "maplibre-worker" }, () => ({
+      contents: fs.readFileSync(
+        path.resolve("node_modules/maplibre-gl/dist/maplibre-gl-worker.mjs"),
+        "utf8",
+      ),
+      loader: "text",
+    }));
+  },
+};
+
 const context = await esbuild.context({
   entryPoints: ["src/main.ts"],
   bundle: true,
+  plugins: [maplibreWorkerPlugin],
   external: [
     "obsidian",
     "electron",

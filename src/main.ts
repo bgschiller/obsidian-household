@@ -6,6 +6,8 @@ import {
 } from "obsidian";
 import { regroupText, ungroupText } from "./grocery";
 import { GroceryButtonsWidget } from "./grocery-buttons";
+import { MapWidget } from "./map-block";
+import { PlaceSuggest } from "./place-suggest";
 import { StarchartWidget } from "./starchart-block";
 
 export default class HouseholdPlugin extends Plugin {
@@ -35,6 +37,15 @@ export default class HouseholdPlugin extends Plugin {
         ctx.addChild(new GroceryButtonsWidget(source, ctx, this.app, el));
       },
     );
+
+    this.registerMarkdownCodeBlockProcessor(
+      "map",
+      (source, el, ctx: MarkdownPostProcessorContext) => {
+        ctx.addChild(new MapWidget(source, ctx, this.app, el));
+      },
+    );
+
+    this.registerEditorSuggest(new PlaceSuggest(this.app));
   }
 
   private groupSelection(editor: Editor): void {
